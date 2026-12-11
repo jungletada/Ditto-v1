@@ -1,22 +1,55 @@
 import argparse
 import torch
 import os
+from pathlib import Path
 from diffsynth import save_video, VideoData
 from diffsynth.pipelines.wan_video_new import WanVideoPipeline, ModelConfig
+
+
+def local_model_options(root):
+    root = Path(root).expanduser()
+    vace = root / "Wan-AI/Wan2.1-VACE-14B"
+    shared = root / "Wan-AI/Wan2.1-T2V-1.3B"
+    shards = [
+        vace / f"diffusion_pytorch_model-{i:05d}-of-00007.safetensors"
+        for i in range(1, 8)
+    ]
+    encoder = shared / "models_t5_umt5-xxl-enc-bf16.pth"
+    vae = shared / "Wan2.1_VAE.pth"
+    tokenizer = shared / "google/umt5-xxl"
+    required = [*shards, encoder, vae, tokenizer / "tokenizer.json"]
+    missing = [str(p) for p in required if not p.is_file()]
+    if missing:
+        raise FileNotFoundError("Missing Ditto model files:\n" + "\n".join(missing))
+    return {
+        "model_configs": [
+            ModelConfig(path=[str(p) for p in shards], offload_device="cpu"),
+            ModelConfig(path=str(encoder), offload_device="cpu"),
+            ModelConfig(path=str(vae), offload_device="cpu"),
+        ],
+        "tokenizer_config": ModelConfig(path=str(tokenizer)),
+        "redirect_common_files": False,
+    }
 
 
 def main(args):
 
     device = f"cuda:{args.device_id}"
 
+    if args.model_root:
+        model_options = local_model_options(args.model_root)
+    else:
+        model_options = {
+            "model_configs": [
+                ModelConfig(model_id="Wan-AI/Wan2.1-VACE-14B", origin_file_pattern="diffusion_pytorch_model*.safetensors", offload_device="cpu"),
+                ModelConfig(model_id="Wan-AI/Wan2.1-VACE-14B", origin_file_pattern="models_t5_umt5-xxl-enc-bf16.pth", offload_device="cpu"),
+                ModelConfig(model_id="Wan-AI/Wan2.1-VACE-14B", origin_file_pattern="Wan2.1_VAE.pth", offload_device="cpu"),
+            ]
+        }
     pipe = WanVideoPipeline.from_pretrained(
         torch_dtype=torch.bfloat16,
         device=device,
-        model_configs=[
-            ModelConfig(model_id="Wan-AI/Wan2.1-VACE-14B", origin_file_pattern="diffusion_pytorch_model*.safetensors", offload_device="cpu"),
-            ModelConfig(model_id="Wan-AI/Wan2.1-VACE-14B", origin_file_pattern="models_t5_umt5-xxl-enc-bf16.pth", offload_device="cpu"),
-            ModelConfig(model_id="Wan-AI/Wan2.1-VACE-14B", origin_file_pattern="Wan2.1_VAE.pth", offload_device="cpu"),
-        ],
+        **model_options,
     )
     if args.lora_path:
         print(f"Loading Ditto LoRA model: {args.lora_path} (alpha={args.lora_alpha})")
@@ -47,6 +80,8 @@ def main(args):
         negative_prompt="色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走",
         vace_video=video,
         vace_reference_image=reference_image,
+        height=args.height,
+        width=args.width,
         num_frames=num_frames,
         seed=args.seed,
         tiled=True,
@@ -64,6 +99,11 @@ if __name__ == "__main__":
 
     parser.add_argument("--input_video", type=str, required=True, help="Path to the input video file.")
     parser.add_argument("--output_video", type=str, required=True, help="Path to save the output video file.")
+    parser.add_argument(
+        "--model_root",
+        default=os.environ.get("DITTO_MODEL_ROOT"),
+        help="Use predownloaded Wan-AI checkpoints under this directory without auto-download.",
+    )
     parser.add_argument("--lora_path", type=str, default=None, help="Optional path to a LoRA model file (.safetensors).")
     parser.add_argument("--device_id", type=int, default=0, help="The ID of the CUDA device to use (e.g., 0, 1, 2).")
     parser.add_argument("--prompt", type=str, required=True, help="The positive prompt describing the target style.")
